@@ -14,6 +14,9 @@ let currentRecipe = null;
 let allLabels = [];
 let activeLabelFilters = new Set();
 let labelsEditingMode = false;
+let labelSections = [];
+let labelSortables = [];
+let sectionsSortable = null;
 let basePortion = 1;
 let currentPortion = 1;
 let sortableIngredients = null;
@@ -108,6 +111,12 @@ function loadLabelsFromCache() {
             allLabels = JSON.parse(cached);
         } catch (e) { console.error(e); }
     }
+    const cachedSections = localStorage.getItem('label_sections');
+    if (cachedSections) {
+        try {
+            labelSections = JSON.parse(cachedSections);
+        } catch (e) { console.error(e); }
+    }
 }
 
 async function loadRecipesFromFirebase() {
@@ -134,9 +143,12 @@ async function loadRecipesFromFirebase() {
         setupSearch();
     }
 
-    // Lade globale Labels
+    // Lade globale Labels und Abschnitte
     try {
-        const labelsRes = await fetch(`${FIREBASE_URL}/labels.json`);
+        const [labelsRes, sectionsRes] = await Promise.all([
+            fetch(`${FIREBASE_URL}/labels.json`),
+            fetch(`${FIREBASE_URL}/label_sections.json`)
+        ]);
         if (labelsRes.ok) {
             const ldata = await labelsRes.json();
             if (ldata) {
@@ -144,7 +156,14 @@ async function loadRecipesFromFirebase() {
                 localStorage.setItem('global_labels', JSON.stringify(allLabels));
             }
         }
-    } catch (e) { console.warn("Konnte Labels nicht laden", e); }
+        if (sectionsRes.ok) {
+            const sdata = await sectionsRes.json();
+            if (sdata && Array.isArray(sdata)) {
+                labelSections = sdata;
+                localStorage.setItem('label_sections', JSON.stringify(labelSections));
+            }
+        }
+    } catch (e) { console.warn("Konnte Labels/Abschnitte nicht laden", e); }
 
     // 2. Aktualisiere im Hintergrund von Firebase
     try {
@@ -1439,13 +1458,6 @@ async function startCameraScanner() {
 
         if (scannerLine) scannerLine.style.display = 'block';
 
-        if (videoDevices.length > 0) {
-            const currentCam = videoDevices[currentDeviceIndex];
-            const name = currentCam.label || `Kamera ${currentDeviceIndex + 1}`;
-            const shortId = currentCam.deviceId ? currentCam.deviceId.substring(0, 8) + '...' : 'unbekannt';
-            showToast('Kamera aktiv', `${name} (ID: ${shortId})`, false);
-        }
-
         scanLoop();
     } catch (err) {
         console.error('Kamera-Zugriffsfehler:', err);
@@ -2277,63 +2289,304 @@ function showRecipeView(recipeOrId) {
 function renderManageLabelsModal() {
     const container = document.getElementById('modal-labels-container');
     if (!container) return;
+
+    // Sektions-Aktionen ein-/ausblenden
+    const actionContainer = document.getElementById('labels-modal-actions');
+    if (actionContainer) {
+        actionContainer.style.display = labelsEditingMode ? 'flex' : 'none';
+    }
+
+    // Zerstöre alte SortableJS Instanzen
+    if (labelSortables && labelSortables.length > 0) {
+        labelSortables.forEach(s => {
+            try { s.destroy(); } catch(e) {}
+        });
+    }
+    labelSortables = [];
+    if (sectionsSortable) {
+        try { sectionsSortable.destroy(); } catch(e) {}
+        sectionsSortable = null;
+    }
+
     container.innerHTML = '';
 
-    // Wir holen alle aktuell vergebenen Labels (aus allLabels und allen Rezepten)
+    // Finde alle vergebenen Labels (aus allLabels und allen Rezepten)
     const uniqueLabels = new Set(allLabels || []);
     Object.values(recipes).forEach(r => {
         if (r && r.labels) {
             r.labels.forEach(l => uniqueLabels.add(l));
         }
     });
+    const currentAllLabelsList = Array.from(uniqueLabels).filter(Boolean).sort();
 
-    const labelsList = Array.from(uniqueLabels).filter(Boolean).sort();
-    if (labelsList.length === 0) {
-        container.innerHTML = '<p style="color: var(--text-muted); font-size: 0.9rem; padding: 20px 0;">Keine Labels vorhanden.</p>';
-        return;
+    // Berechne zugewiesene Labels
+    const assignedLabels = new Set();
+    labelSections.forEach(section => {
+        if (section.labels) {
+            section.labels.forEach(l => assignedLabels.add(l));
+        }
+    });
+
+    // Nicht zugeordnete Labels
+    const unassignedLabels = currentAllLabelsList.filter(l => !assignedLabels.has(l));
+
+    // 1. Rendere "Nicht zugeordnete Labels" Bereich
+    const unassignedSectionDiv = document.createElement('div');
+    unassignedSectionDiv.className = 'unassigned-labels-section';
+    unassignedSectionDiv.innerHTML = `
+        <h4 style="font-size: 0.8rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; margin-bottom: 2px;">Nicht zugeordnete Labels</h4>
+        <div id="unassigned-labels-list" class="labels-list sortable-labels-container" style="display: flex; flex-wrap: wrap;">
+        </div>
+    `;
+    container.appendChild(unassignedSectionDiv);
+
+    const unassignedListEl = unassignedSectionDiv.querySelector('#unassigned-labels-list');
+    if (unassignedLabels.length === 0) {
+        unassignedListEl.innerHTML = `<p class="no-labels-placeholder" style="color: var(--text-muted); font-size: 0.8rem; padding: 2px 0; margin: 0; width: 100%; text-align: center;">Keine unzugeordneten Labels.</p>`;
+    } else {
+        unassignedLabels.forEach(label => {
+            const chip = createLabelChipElement(label);
+            unassignedListEl.appendChild(chip);
+        });
     }
 
-    labelsList.forEach(label => {
-        const isActive = activeLabelFilters.has(label);
-        const chip = document.createElement('div');
-        chip.className = `label-chip ${isActive ? 'is-active' : ''}`;
-        chip.style.display = 'inline-flex';
-        chip.style.alignItems = 'center';
-        chip.style.padding = '4px 10px';
-        chip.style.borderRadius = '16px';
-        chip.style.cursor = 'pointer';
-        if (!isActive) {
-            chip.style.background = '#f1f5f9';
-            chip.style.border = '1px solid #cbd5e1';
-        }
-        const showTrash = labelsEditingMode ? 'inline-flex' : 'none';
-        chip.innerHTML = `
-            <span>${label}</span>
-            <span class="remove-label" style="cursor: pointer; margin-left: 8px; display: ${showTrash}; align-items: center; color: #ef4444;" title="Label global löschen">
-                <i data-feather="trash-2" style="width: 14px; height: 14px;"></i>
-            </span>
+    // 2. Rendere Abschnitte
+    const sectionsListDiv = document.createElement('div');
+    sectionsListDiv.id = 'label-sections-list';
+    sectionsListDiv.className = 'sortable-sections-container';
+    container.appendChild(sectionsListDiv);
+
+    labelSections.forEach((section, sIdx) => {
+        const sectionLabels = section.labels || [];
+        const isAllChecked = sectionLabels.length > 0 && sectionLabels.every(l => activeLabelFilters.has(l));
+        const isIndeterminate = sectionLabels.length > 0 && !isAllChecked && sectionLabels.some(l => activeLabelFilters.has(l));
+
+        const sectionDiv = document.createElement('div');
+        sectionDiv.className = 'label-section';
+        sectionDiv.dataset.id = section.id || `sec-${sIdx}`;
+        sectionDiv.dataset.collapsed = section.collapsed || 'false';
+
+        sectionDiv.innerHTML = `
+            <div class="prep-section-item" style="display: flex; align-items: center; gap: 8px; width: 100%;">
+                <span class="prep-drag-handle" style="display: ${labelsEditingMode ? 'flex' : 'none'}; cursor: grab; color: #cbd5e1;"><i data-feather="menu" style="width: 14px; height: 14px;"></i></span>
+                <input type="checkbox" class="section-checkbox" ${isAllChecked ? 'checked' : ''} style="cursor: pointer; width: 16px; height: 16px;">
+                <h3 class="section-title" contenteditable="${labelsEditingMode}" data-placeholder="Abschnitts-Titel..." style="margin-left: 0; padding-left: 8px; flex: 1; outline: none;">${section.name}</h3>
+                <button class="section-collapse-btn" title="Zugeordnete Labels ein-/ausklappen">
+                    <i data-feather="${section.collapsed ? 'chevron-right' : 'chevron-down'}" style="width: 16px; height: 16px;"></i>
+                </button>
+                <button class="zutat-delete-btn" title="Abschnitt entfernen" style="display: ${labelsEditingMode ? 'flex' : 'none'};"><i data-feather="x" style="width: 14px; height: 14px;"></i></button>
+            </div>
+            <div class="label-section-content labels-list sortable-labels-container" style="display: ${section.collapsed ? 'none' : 'flex'}; flex-wrap: wrap;">
+            </div>
         `;
-        
-        chip.addEventListener('click', (e) => {
-            if (e.target.closest('.remove-label')) return; // ignore delete clicks
-            if (activeLabelFilters.has(label)) {
-                activeLabelFilters.delete(label);
-            } else {
-                activeLabelFilters.add(label);
-            }
-            renderManageLabelsModal();
-            renderRecipesList();
-        });
-        
-        chip.querySelector('.remove-label').onclick = (e) => {
-            e.stopPropagation();
-            deleteGlobalLabel(label);
-        };
-        
-        container.appendChild(chip);
+
+        const sectionContentEl = sectionDiv.querySelector('.label-section-content');
+        if (sectionLabels.length === 0) {
+            sectionContentEl.innerHTML = `<p class="no-labels-placeholder" style="color: var(--text-muted); font-size: 0.8rem; padding: 2px 0; margin: 0; width: 100%; text-align: center;">Zieh Labels hierher.</p>`;
+        } else {
+            sectionLabels.forEach(label => {
+                const chip = createLabelChipElement(label);
+                sectionContentEl.appendChild(chip);
+            });
+        }
+
+        // Event Listeners für Sektion
+        const checkbox = sectionDiv.querySelector('.section-checkbox');
+        if (checkbox) {
+            if (isIndeterminate) checkbox.indeterminate = true;
+            checkbox.addEventListener('change', (e) => {
+                const checked = e.target.checked;
+                sectionLabels.forEach(l => {
+                    if (checked) {
+                        activeLabelFilters.add(l);
+                    } else {
+                        activeLabelFilters.delete(l);
+                    }
+                });
+                renderManageLabelsModal();
+                renderRecipesList();
+            });
+        }
+
+        const collapseBtn = sectionDiv.querySelector('.section-collapse-btn');
+        if (collapseBtn) {
+            collapseBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                section.collapsed = !section.collapsed;
+                saveLabelSections();
+                renderManageLabelsModal();
+            });
+        }
+
+        const deleteBtn = sectionDiv.querySelector('.zutat-delete-btn');
+        if (deleteBtn) {
+            deleteBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                deleteLabelSection(sIdx);
+            });
+        }
+
+        const titleEl = sectionDiv.querySelector('.section-title');
+        if (titleEl) {
+            titleEl.addEventListener('blur', () => {
+                const newName = titleEl.textContent.trim();
+                if (newName && newName !== section.name) {
+                    section.name = newName;
+                    saveLabelSections();
+                }
+            });
+            titleEl.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    titleEl.blur();
+                }
+            });
+        }
+
+        sectionsListDiv.appendChild(sectionDiv);
     });
 
     if (typeof feather !== 'undefined') feather.replace();
+
+    // Initialisiere SortableJS
+    initializeSortables();
+}
+
+function createLabelChipElement(label) {
+    const isActive = activeLabelFilters.has(label);
+    const chip = document.createElement('div');
+    chip.className = `label-chip ${isActive ? 'is-active' : ''}`;
+    chip.style.display = 'inline-flex';
+    chip.style.alignItems = 'center';
+    chip.style.padding = '4px 10px';
+    chip.style.borderRadius = '16px';
+    chip.style.cursor = 'pointer';
+    if (!isActive) {
+        chip.style.background = '#f1f5f9';
+        chip.style.border = '1px solid #cbd5e1';
+    }
+    const showTrash = labelsEditingMode ? 'inline-flex' : 'none';
+    chip.innerHTML = `
+        <span>${label}</span>
+        <span class="remove-label" style="cursor: pointer; margin-left: 8px; display: ${showTrash}; align-items: center; color: #ef4444;" title="Label global löschen">
+            <i data-feather="trash-2" style="width: 14px; height: 14px;"></i>
+        </span>
+    `;
+
+    chip.addEventListener('click', (e) => {
+        if (labelsEditingMode) return; // Im Edit-Modus soll Klick nichts filtern
+        if (e.target.closest('.remove-label')) return; // ignore delete clicks
+        if (activeLabelFilters.has(label)) {
+            activeLabelFilters.delete(label);
+        } else {
+            activeLabelFilters.add(label);
+        }
+        renderManageLabelsModal();
+        renderRecipesList();
+    });
+
+    chip.querySelector('.remove-label').onclick = (e) => {
+        e.stopPropagation();
+        deleteGlobalLabel(label);
+    };
+
+    return chip;
+}
+
+function initializeSortables() {
+    if (typeof Sortable === 'undefined') return;
+
+    // 1. Labels sortierbar machen (zwischen Nicht-zugeordnet und Sektionen)
+    document.querySelectorAll('.sortable-labels-container').forEach(el => {
+        const sortable = new Sortable(el, {
+            group: 'labels',
+            animation: 150,
+            ghostClass: 'sortable-ghost',
+            disabled: !labelsEditingMode,
+            onEnd: () => {
+                syncLabelsFromDOM();
+                renderManageLabelsModal(); // Re-render to clear any placeholders
+            }
+        });
+        labelSortables.push(sortable);
+    });
+
+    // 2. Sektionen selbst verschiebbar machen
+    const sectionsListEl = document.getElementById('label-sections-list');
+    if (sectionsListEl) {
+        sectionsSortable = new Sortable(sectionsListEl, {
+            handle: '.prep-drag-handle',
+            animation: 150,
+            ghostClass: 'sortable-ghost',
+            disabled: !labelsEditingMode,
+            onEnd: () => {
+                syncLabelsFromDOM();
+                renderManageLabelsModal();
+            }
+        });
+    }
+}
+
+function syncLabelsFromDOM() {
+    const sectionsList = [];
+    document.querySelectorAll('.label-section').forEach((secEl, sIdx) => {
+        const id = secEl.dataset.id || `sec-${sIdx}`;
+        const titleEl = secEl.querySelector('.section-title');
+        const name = titleEl ? titleEl.textContent.trim() : `Abschnitt ${sIdx + 1}`;
+        const collapsed = secEl.dataset.collapsed === 'true';
+
+        const sectionLabels = [];
+        secEl.querySelectorAll('.label-section-content .label-chip').forEach(chip => {
+            const labelText = chip.querySelector('span').textContent.trim();
+            sectionLabels.push(labelText);
+        });
+
+        sectionsList.push({
+            id: id,
+            name: name,
+            labels: sectionLabels,
+            collapsed: collapsed
+        });
+    });
+
+    labelSections = sectionsList;
+    saveLabelSections();
+}
+
+function addLabelSection() {
+    const sectionName = prompt("Name des neuen Abschnitts:");
+    if (!sectionName) return;
+    const cleanName = sectionName.trim();
+    if (!cleanName) return;
+
+    labelSections.push({
+        id: `sec-${Date.now()}`,
+        name: cleanName,
+        labels: [],
+        collapsed: false
+    });
+    saveLabelSections();
+    renderManageLabelsModal();
+}
+
+function deleteLabelSection(index) {
+    const section = labelSections[index];
+    if (!section) return;
+    const confirmDelete = confirm(`Möchtest du den Abschnitt "${section.name}" wirklich löschen? Die zugeordneten Labels werden in den unzugeordneten Bereich verschoben.`);
+    if (!confirmDelete) return;
+
+    labelSections.splice(index, 1);
+    saveLabelSections();
+    renderManageLabelsModal();
+}
+
+function saveLabelSections() {
+    localStorage.setItem('label_sections', JSON.stringify(labelSections));
+    fetch(`${FIREBASE_URL}/label_sections.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(labelSections)
+    }).catch(err => console.warn("Konnte Label-Abschnitte nicht in Firebase sichern:", err));
 }
 
 async function deleteGlobalLabel(label) {
@@ -2347,6 +2600,14 @@ async function deleteGlobalLabel(label) {
     // 1. Aus globaler Liste entfernen
     allLabels = (allLabels || []).filter(l => l !== label);
     localStorage.setItem('global_labels', JSON.stringify(allLabels));
+
+    // Aus Sektionen entfernen
+    labelSections.forEach(sec => {
+        if (sec.labels) {
+            sec.labels = sec.labels.filter(l => l !== label);
+        }
+    });
+    saveLabelSections();
 
     // 2. Aus allen Rezepten entfernen
     let updatedCount = 0;
@@ -2588,6 +2849,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         renderManageLabelsModal();
     });
+
+    document.getElementById('btn-add-label-section')?.addEventListener('click', addLabelSection);
 
     document.getElementById('btn-pdf-download')?.addEventListener('click', () => {
         window.print();

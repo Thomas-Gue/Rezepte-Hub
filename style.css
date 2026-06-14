@@ -2830,3 +2830,103 @@ body {
     transform: translateY(-3px);
     box-shadow: var(--shadow-lg);
 }
+
+/* ── CUSTOM LABEL BUTTON ── */
+#btn-manage-labels {
+    background: var(--gradient-dark);
+    color: #ffffff;
+    border: none;
+    box-shadow: var(--shadow-sm);
+}
+
+#btn-manage-labels:hover {
+    background: var(--gradient-dark) !important;
+    color: #ffffff !important;
+    opacity: 0.9;
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-md);
+}
+
+/* ── LABEL SECTIONS IN MODAL ── */
+#labels-manage-modal .label-section {
+    width: 100%;
+    margin-bottom: 4px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid #f1f5f9;
+}
+
+#labels-manage-modal .label-section:last-child {
+    border-bottom: none;
+    margin-bottom: 0;
+    padding-bottom: 0;
+}
+
+#labels-manage-modal .prep-section-item {
+    margin-top: 0;
+    margin-bottom: 0;
+    padding: 2px 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+}
+
+#labels-manage-modal .section-title {
+    margin-left: -6px;
+    padding: 0 6px;
+    border-left: 3px solid var(--accent-blue);
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+#labels-manage-modal .prep-drag-handle,
+#labels-manage-modal .zutat-delete-btn {
+    display: none;
+    align-items: center;
+    justify-content: center;
+}
+
+#labels-manage-modal.is-editing .prep-drag-handle,
+#labels-manage-modal.is-editing .zutat-delete-btn {
+    display: inline-flex;
+}
+
+#labels-manage-modal .section-collapse-btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    border-radius: 50%;
+    transition: background 0.15s, color 0.15s;
+}
+
+#labels-manage-modal .section-collapse-btn:hover {
+    background: rgba(0, 0, 0, 0.05);
+    color: var(--accent-blue);
+}
+
+#labels-manage-modal .section-checkbox {
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+    accent-color: var(--accent-blue);
+}
+
+/* Extrem kompakte Abstände für die Label-Listen im Modal */
+#labels-manage-modal .sortable-labels-container {
+    min-height: auto;
+    padding: 2px 0;
+    margin-top: 6px;
+    gap: 4px;
+    border: none !important;
+}
+
+#labels-manage-modal .label-chip {
+    padding: 2px 8px !important;
+    font-size: 0.8rem !important;
+    border-radius: 12px !important;
+    margin: 0 !important;
+}

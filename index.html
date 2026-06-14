@@ -580,8 +580,15 @@
             </div>
             <p class="modal-subtitle">Hier siehst du alle registrierten Labels. Klicke auf ein Label, um es unwiderruflich aus der Datenbank und allen Rezepten zu entfernen.</p>
             
-            <div id="modal-labels-container" class="labels-list" style="margin-top: 20px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; max-height: 240px; overflow-y: auto; padding: 10px; border: 1px dashed #cbd5e1; border-radius: var(--radius-md); overflow-x: hidden;">
+            <div id="modal-labels-container" class="labels-list" style="margin-top: 20px; max-height: 450px; overflow-y: auto; padding: 10px; border: 1px dashed #cbd5e1; border-radius: var(--radius-md); overflow-x: hidden;">
                 <!-- Dynamisch: Alle vergebenen Labels werden hier gerendert -->
+            </div>
+            
+            <!-- Sektions-Aktionen (nur sichtbar wenn labelsEditingMode aktiv ist) -->
+            <div class="prep-actions" id="labels-modal-actions" style="margin-top: 16px; display: none;">
+                <button class="add-section-btn" id="btn-add-label-section" style="width: 100%; flex: none;">
+                    <i data-feather="plus-square"></i> Abschnitt hinzufügen
+                </button>
             </div>
             
             <div class="modal-actions" style="margin-top: 24px; display: flex; gap: 12px; justify-content: center;">
