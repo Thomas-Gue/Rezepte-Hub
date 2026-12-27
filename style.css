@@ -2930,3 +2930,35 @@ body {
     border-radius: 12px !important;
     margin: 0 !important;
 }
+
+/* Anmelde-Button: am Handy unter der Begrüßung, sonst oben rechts */
+#btn-auth {
+    margin-top: 12px;
+}
+
+@media (min-width: 600px) {
+    #main-view > .header {
+        position: relative;
+        padding-right: 120px;
+    }
+
+    #btn-auth {
+        position: absolute;
+        top: 6px;
+        right: 0;
+        margin-top: 0;
+    }
+}
+
+/* Nur-Lesen: Bearbeitungselemente ausblenden */
+.read-only #btn-delete-recipe,
+.read-only #label-search-container,
+.read-only #rv-labels-list .remove-label,
+.read-only #btn-portion-settings,
+.read-only #btn-zutaten-settings,
+.read-only #btn-prep-settings,
+.read-only #btn-labels-settings,
+.read-only .zutaten-footer-btns,
+.read-only .zubereitung-box .prep-actions {
+    display: none !important;
+}

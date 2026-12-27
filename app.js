@@ -31,6 +31,174 @@ let previousView = 'main-view';      // Speichert die vorherige Ansicht für Zur
 
 
 // ============================================================
+// ANMELDUNG & ZUGRIFFSSCHUTZ
+// Den eigentlichen Schutz übernehmen die Regeln in der Firebase-Konsole.
+// Die App blendet nur aus, was ohne Anmeldung ohnehin abgelehnt würde.
+// ============================================================
+const FIREBASE_CONFIG = {
+    // Kein Passwort: Dieser Schlüssel benennt nur das Projekt und darf öffentlich sein.
+    apiKey: "AIzaSyCsqOt8_jcq9RHlImtEOHwmEaZCFhQDIK8",
+    authDomain: "rezepte-hub.firebaseapp.com",
+    databaseURL: FIREBASE_URL,
+    projectId: "rezepte-hub",
+    appId: "1:1000236670979:web:edffe825c2db1b6b236e36"
+};
+const PUBLIC_PATHS = ['recipes', 'labels', 'label_sections', 'deleted_recipes'];
+
+let auth = null;
+let idToken = null;
+let idTokenExpires = 0;
+// Letzter bekannter Stand, damit ein angemeldetes Gerät auch offline weiter bearbeiten kann
+let isEditor = localStorage.getItem('is_editor') === '1';
+let resolveAuthReady;
+const authReady = new Promise(resolve => { resolveAuthReady = resolve; });
+
+async function refreshIdToken() {
+    const user = auth && auth.currentUser;
+    if (!user) {
+        idToken = null;
+        idTokenExpires = 0;
+        return null;
+    }
+    const result = await user.getIdTokenResult();
+    idToken = result.token;
+    idTokenExpires = new Date(result.expirationTime).getTime();
+    return idToken;
+}
+
+// Ersatz für fetch() bei allen Datenbankzugriffen: hängt die Anmeldung an.
+async function dbFetch(url, options = {}) {
+    const isWrite = (options.method || 'GET') !== 'GET';
+    const firstSegment = url.slice(FIREBASE_URL.length + 1).split(/[/.?]/)[0];
+    if (!isWrite && PUBLIC_PATHS.includes(firstSegment)) return fetch(url, options);
+    if (isWrite && !isEditor) throw new Error('Nur mit Anmeldung möglich');
+
+    // Ohne await, solange das Token gültig ist: So geht das Speichern beim Schließen der Seite noch raus.
+    if (!idToken || idTokenExpires - Date.now() < 60000) {
+        await authReady;
+        await refreshIdToken();
+    }
+    if (!idToken) throw new Error('Nicht angemeldet');
+    return fetch(url + (url.includes('?') ? '&' : '?') + 'auth=' + encodeURIComponent(idToken), options);
+}
+
+function requireEditor() {
+    if (isEditor) return true;
+    showToast('Bitte anmelden', 'Das geht nur mit einem freigegebenen Konto.', true);
+    return false;
+}
+
+function applyAccessMode() {
+    document.body.classList.toggle('read-only', !isEditor);
+    ['rv-titel', 'rv-kurzbeschreibung'].forEach(id => {
+        document.getElementById(id)?.setAttribute('contenteditable', String(isEditor));
+    });
+    const label = document.getElementById('auth-label');
+    if (label) label.textContent = (auth && auth.currentUser) || isEditor ? 'Abmelden' : 'Anmelden';
+}
+
+function setEditor(value) {
+    const changed = isEditor !== value;
+    isEditor = value;
+    if (value) localStorage.setItem('is_editor', '1');
+    else localStorage.removeItem('is_editor');
+    applyAccessMode();
+    if (!changed) return;
+
+    if (!value) {
+        if (autosaveTimeout) clearTimeout(autosaveTimeout);
+        labelsEditingMode = false;
+        document.querySelectorAll('.is-editing').forEach(el => el.classList.remove('is-editing'));
+    }
+    const recipeView = document.getElementById('recipe-view');
+    if (currentRecipe && recipeView && recipeView.style.display !== 'none') loadRecipe(currentRecipe);
+}
+
+// Fragt die Datenbank, ob dieses Konto freigegeben ist. Die Liste der Konten steht nur in den Regeln.
+async function checkEditorAccess() {
+    if (!auth || !auth.currentUser) return false;
+    await refreshIdToken();
+    const res = await fetch(`${FIREBASE_URL}/.json?orderBy="$key"&limitToFirst=1&auth=${encodeURIComponent(idToken)}`);
+    if (res.ok) return true;
+    if (res.status === 401 || res.status === 403) return false;
+    throw new Error(`Prüfung fehlgeschlagen (${res.status})`);
+}
+
+function initAuth() {
+    applyAccessMode();
+    document.getElementById('btn-auth')?.addEventListener('click', toggleLogin);
+
+    if (typeof firebase === 'undefined') {
+        console.error('Anmelde-Baustein konnte nicht geladen werden.');
+        resolveAuthReady();
+        return;
+    }
+    firebase.initializeApp(FIREBASE_CONFIG);
+    auth = firebase.auth();
+    auth.languageCode = 'de';
+
+    auth.onAuthStateChanged(async user => {
+        try {
+            const allowed = await checkEditorAccess();
+            const wasEditor = isEditor;
+            setEditor(allowed);
+            if (user && !allowed) {
+                showToast('Nur Lesen', `${user.email} ist nicht zum Bearbeiten freigegeben.`, true);
+            } else if (allowed && !wasEditor) {
+                showToast('Angemeldet', 'Du kannst jetzt Rezepte bearbeiten.');
+            }
+            if (allowed) {
+                ingredientSearchCache = {};
+                loadRecipesFromFirebase();
+                prewarmFirebaseSearchIndex();
+            }
+        } catch (err) {
+            // Offline: letzten bekannten Stand behalten
+            console.warn('Anmeldung konnte nicht geprüft werden:', err);
+            applyAccessMode();
+        } finally {
+            resolveAuthReady();
+        }
+    });
+}
+
+async function toggleLogin() {
+    if (!auth) {
+        showToast('Anmeldung nicht verfügbar', 'Bitte Seite neu laden.', true);
+        return;
+    }
+    if (auth.currentUser) {
+        if (!confirm('Auf diesem Gerät abmelden?')) return;
+        saveCurrentRecipeImmediately();
+        await auth.signOut();
+        return;
+    }
+    try {
+        const provider = new firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        await auth.signInWithPopup(provider);
+    } catch (err) {
+        if (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request') return;
+        console.error('Anmeldung fehlgeschlagen:', err);
+        const hint = err.code === 'auth/popup-blocked'
+            ? 'Bitte Pop-ups für diese Seite erlauben.'
+            : 'Bitte später noch einmal versuchen.';
+        showToast('Anmeldung fehlgeschlagen', hint, true);
+    }
+}
+
+// Macht Text aus der Datenbank für innerHTML ungefährlich.
+// Bereits kodierte Zeichen (z. B. &amp; in Produktnamen) bleiben erhalten.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&(?!(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);)/gi, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// ============================================================
 // PERFORMANCE UTILITIES
 // ============================================================
 function debounce(func, wait) {
@@ -55,8 +223,8 @@ function showToast(title, message, isError = false) {
     toast.innerHTML = `
         <div class="toast-icon">${icon}</div>
         <div class="toast-content">
-            <div class="toast-title">${title}</div>
-            <div class="toast-message">${message}</div>
+            <div class="toast-title">${escapeHtml(title)}</div>
+            <div class="toast-message">${escapeHtml(message)}</div>
         </div>
     `;
 
@@ -119,9 +287,30 @@ function loadLabelsFromCache() {
     }
 }
 
+// Änderungen, die ohne Anmeldung nicht hochgeladen werden konnten, bis zur Anmeldung aufheben
+function readPendingRecipes() {
+    try {
+        return JSON.parse(localStorage.getItem('pending_recipes')) || {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function restorePendingRecipes() {
+    const pending = readPendingRecipes();
+    Object.keys(pending).forEach(id => {
+        if (!recipes[id] || (pending[id].lastUpdated || 0) > (recipes[id].lastUpdated || 0)) {
+            recipes[id] = pending[id];
+        }
+    });
+    localStorage.setItem('recipes_cache', JSON.stringify(recipes));
+    localStorage.removeItem('pending_recipes');
+}
+
 async function loadRecipesFromFirebase() {
     // 1. Lade SOFORT aus dem lokalen Cache
     loadRecipesFromCache();
+    if (isEditor && localStorage.getItem('pending_recipes')) restorePendingRecipes();
     loadLabelsFromCache();
 
     // Bereinige vorgerfertigte Standardrezepte falls vorhanden
@@ -132,7 +321,7 @@ async function loadRecipesFromFirebase() {
             delete recipes[id];
             cleanedAny = true;
             // Aus Firebase löschen
-            fetch(`${FIREBASE_URL}/recipes/${id}.json`, { method: 'DELETE' })
+            dbFetch(`${FIREBASE_URL}/recipes/${id}.json`, { method: 'DELETE' })
                 .catch(err => console.warn("Fehler beim Löschen des Standardrezepts:", err));
         }
     });
@@ -146,8 +335,8 @@ async function loadRecipesFromFirebase() {
     // Lade globale Labels und Abschnitte
     try {
         const [labelsRes, sectionsRes] = await Promise.all([
-            fetch(`${FIREBASE_URL}/labels.json`),
-            fetch(`${FIREBASE_URL}/label_sections.json`)
+            dbFetch(`${FIREBASE_URL}/labels.json`),
+            dbFetch(`${FIREBASE_URL}/label_sections.json`)
         ]);
         if (labelsRes.ok) {
             const ldata = await labelsRes.json();
@@ -168,8 +357,8 @@ async function loadRecipesFromFirebase() {
     // 2. Aktualisiere im Hintergrund von Firebase
     try {
         const [recipesRes, deletedRes] = await Promise.all([
-            fetch(`${FIREBASE_URL}/recipes.json`),
-            fetch(`${FIREBASE_URL}/deleted_recipes.json`)
+            dbFetch(`${FIREBASE_URL}/recipes.json`),
+            dbFetch(`${FIREBASE_URL}/deleted_recipes.json`)
         ]);
         if (!recipesRes.ok) throw new Error("Netzwerkfehler beim Laden der Rezepte");
 
@@ -183,6 +372,7 @@ async function loadRecipesFromFirebase() {
 
         // Seeding falls Firebase komplett leer ist und keine gelöschten Rezepte da sind
         if (!data && Object.keys(deletedData).length === 0) {
+            if (!isEditor) return;
             console.log("Firebase ist leer. Initialisiere Standardrezepte (Seeding)...");
             await seedDefaultRecipes();
             return;
@@ -193,7 +383,7 @@ async function loadRecipesFromFirebase() {
             defaultIds.forEach(id => {
                 if (data[id]) {
                     delete data[id];
-                    fetch(`${FIREBASE_URL}/recipes/${id}.json`, { method: 'DELETE' }).catch(e => {});
+                    dbFetch(`${FIREBASE_URL}/recipes/${id}.json`, { method: 'DELETE' }).catch(e => {});
                 }
             });
         } else {
@@ -205,7 +395,15 @@ async function loadRecipesFromFirebase() {
         let mergedRecipes = { ...data };
         let hasLocalEditsToSync = false;
 
-        if (recipes) {
+        if (!isEditor) {
+            // Nur-Lesen: immer den Stand der Datenbank zeigen, eigene Änderungen aber aufheben
+            const pending = readPendingRecipes();
+            Object.keys(recipes || {}).forEach(id => {
+                const isNewer = !data[id] || (recipes[id].lastUpdated || 0) > (data[id].lastUpdated || 0);
+                if (!deletedData[id] && isNewer) pending[id] = recipes[id];
+            });
+            if (Object.keys(pending).length > 0) localStorage.setItem('pending_recipes', JSON.stringify(pending));
+        } else if (recipes) {
             Object.keys(recipes).forEach(id => {
                 const localRec = recipes[id];
                 const fbRec = data[id];
@@ -267,7 +465,7 @@ async function loadRecipesFromFirebase() {
         if (cachedStr !== incomingStr || hasLocalEditsToSync) {
             console.log("Datenbestand aktualisiert. UI wird flüssig geupdatet...");
 
-            if (currentRecipe && currentRecipe.id && mergedRecipes[currentRecipe.id]) {
+            if (isEditor && currentRecipe && currentRecipe.id && mergedRecipes[currentRecipe.id]) {
                 mergedRecipes[currentRecipe.id] = currentRecipe;
             }
 
@@ -295,7 +493,7 @@ async function loadRecipesFromFirebase() {
 
 async function seedDefaultRecipes() {
     try {
-        const response = await fetch(`${FIREBASE_URL}/recipes.json`, {
+        const response = await dbFetch(`${FIREBASE_URL}/recipes.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(DEFAULT_RECIPES)
@@ -316,6 +514,7 @@ async function seedDefaultRecipes() {
 }
 
 async function saveRecipeToFirebase(recipe, updateTimestamp = true) {
+    if (!isEditor) return;
     try {
         if (updateTimestamp) {
             recipe.lastUpdated = Date.now();
@@ -325,7 +524,7 @@ async function saveRecipeToFirebase(recipe, updateTimestamp = true) {
         localStorage.setItem('recipes_cache', JSON.stringify(recipes));
 
         // Schreibe asynchron in den Hintergrund
-        const response = await fetch(`${FIREBASE_URL}/recipes/${recipe.id}.json`, {
+        const response = await dbFetch(`${FIREBASE_URL}/recipes/${recipe.id}.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(recipe)
@@ -685,19 +884,26 @@ function renderPreparationEditor(recipe) {
             div.dataset.type = 'section';
             div.innerHTML = `
                 <span class="prep-drag-handle"><i data-feather="menu"></i></span>
-                <h3 class="section-title" contenteditable="true" data-placeholder="Abschnitts-Titel...">${item.text}</h3>
-                <button class="zutat-delete-btn" title="Abschnitt entfernen" onclick="this.parentElement.remove(); syncPreparationToMarkdown(); saveCurrentRecipeImmediately();"><i data-feather="x"></i></button>
+                <h3 class="section-title" contenteditable="${isEditor}" data-placeholder="Abschnitts-Titel...">${escapeHtml(item.text)}</h3>
+                <button class="zutat-delete-btn" title="Abschnitt entfernen"><i data-feather="x"></i></button>
             `;
         } else {
             div.className = 'prep-step-item' + (item.completed ? ' is-completed' : '');
             div.dataset.type = 'step';
             div.innerHTML = `
                 <span class="prep-drag-handle"><i data-feather="menu"></i></span>
-                <span class="step-number" onclick="toggleStepCompleted(this)" title="Status umschalten">${stepCount++}</span>
-                <p class="step-content" contenteditable="true" data-placeholder="Schritt beschreiben...">${item.text}</p>
-                <button class="zutat-delete-btn" title="Schritt entfernen" onclick="this.parentElement.remove(); syncPreparationToMarkdown(); saveCurrentRecipeImmediately();"><i data-feather="x"></i></button>
+                <span class="step-number" title="Status umschalten">${stepCount++}</span>
+                <p class="step-content" contenteditable="${isEditor}" data-placeholder="Schritt beschreiben...">${escapeHtml(item.text)}</p>
+                <button class="zutat-delete-btn" title="Schritt entfernen"><i data-feather="x"></i></button>
             `;
         }
+        div.querySelector('.zutat-delete-btn').addEventListener('click', () => {
+            div.remove();
+            syncPreparationToMarkdown();
+            saveCurrentRecipeImmediately();
+        });
+        const stepNumber = div.querySelector('.step-number');
+        if (stepNumber) stepNumber.addEventListener('click', () => toggleStepCompleted(stepNumber));
         list.appendChild(div);
     });
     if (typeof feather !== 'undefined') feather.replace();
@@ -840,15 +1046,22 @@ function renderIngredients(zutaten, curPort, basePort) {
 
         li.innerHTML = `
             <span class="zutat-drag-handle"><i data-feather="menu"></i></span>
-            <span class="zutat-menge" contenteditable="true" data-base="${z.menge}" onclick="event.stopPropagation()">${scaledMenge}</span>
-            <select class="zutat-einheit-select" onclick="event.stopPropagation()">
+            <span class="zutat-menge" contenteditable="${isEditor}" data-base="${escapeHtml(z.menge)}">${scaledMenge}</span>
+            <select class="zutat-einheit-select" ${isEditor ? '' : 'disabled'}>
                 ${selectOptionsHtml}
             </select>
             <span class="zutat-name-wrapper">
-                <span class="zutat-name" contenteditable="true" onclick="event.stopPropagation()">${z.name}</span>${asteriskHtml}
+                <span class="zutat-name" contenteditable="${isEditor}">${escapeHtml(z.name)}</span>${asteriskHtml}
             </span>
-            <button class="zutat-delete-btn" title="Zutat entfernen" onclick="event.stopPropagation(); deleteIngredient(${index})"><i data-feather="x"></i></button>
+            <button class="zutat-delete-btn" title="Zutat entfernen"><i data-feather="x"></i></button>
         `;
+        li.querySelector('.zutat-delete-btn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            deleteIngredient(index);
+        });
+        li.querySelectorAll('.zutat-menge, .zutat-name, .zutat-einheit-select').forEach(el => {
+            el.addEventListener('click', (e) => e.stopPropagation());
+        });
         list.appendChild(li);
 
         // Klick auf Verschiebe-Button öffnet Details im Bearbeitungsmodus
@@ -1014,6 +1227,7 @@ function loadRecipe(recipe) {
 // AUTOSAVE ENGINE (Debounced)
 // ============================================================
 function triggerAutosave() {
+    if (!isEditor) return;
     if (autosaveTimeout) clearTimeout(autosaveTimeout);
 
     // Lokales Update sofort (für UI Konsistenz)
@@ -1033,6 +1247,7 @@ function triggerAutosave() {
 }
 
 function saveCurrentRecipeImmediately() {
+    if (!isEditor) return;
     if (autosaveTimeout) clearTimeout(autosaveTimeout);
     if (currentRecipe && currentRecipe.id) {
         syncAllToState();
@@ -1079,6 +1294,7 @@ function syncAllToState() {
 // PORTION SETTINGS MODAL
 // ============================================================
 function openPortionModal() {
+    if (!requireEditor()) return;
     document.getElementById('manual-portion-input').value = currentRecipe.portionen;
     document.getElementById('portion-settings-modal').style.display = 'flex';
 }
@@ -1106,6 +1322,7 @@ function saveManualPortions() {
 // DURATION SETTINGS MODAL
 // ============================================================
 function openDurationModal() {
+    if (!requireEditor()) return;
     const totalMinutes = currentRecipe.dauer || 0;
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
@@ -1250,7 +1467,7 @@ function saveIngredientDetail() {
         };
 
         // Direkt unter Barcode abspeichern (Firebase-Suche greift automatisch darauf zu)
-        fetch(`${FIREBASE_URL}/${z.barcode}.json`, {
+        dbFetch(`${FIREBASE_URL}/${z.barcode}.json`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(globalProductData)
@@ -1340,20 +1557,31 @@ if ('BarcodeDetector' in window) {
         .catch(e => console.warn('Fehler bei Überprüfung der Barcode-Formate', e));
 }
 
+// Lädt zxing-wasm nur, wenn der Browser keinen eigenen Barcode-Scanner hat
+function loadBarcodeFallback() {
+    if (window.zxingReadBarcodes || document.getElementById('zxing-script')) return;
+    const script = document.createElement('script');
+    script.id = 'zxing-script';
+    script.src = 'vendor/zxing-reader.js';
+    script.onload = () => {
+        ZXingWASM.prepareZXingModule({
+            overrides: { locateFile: (file, prefix) => file.endsWith('.wasm') ? 'vendor/zxing_reader.wasm' : prefix + file }
+        });
+        window.zxingReadBarcodes = ZXingWASM.readBarcodes;
+    };
+    script.onerror = () => {
+        script.remove();
+        console.error('Fehler beim Laden von zxing-wasm');
+    };
+    document.head.appendChild(script);
+}
+
 async function startCameraScanner() {
     const video = document.getElementById('barcode-video');
     const scannerLine = document.getElementById('scanner-line');
     if (!video) return;
 
-    // Dynamischer Import von zxing-wasm (nur wenn benötigt und nicht schon geladen)
-    if (!nativeBarcodeDetector && !window.zxingReadBarcodes) {
-        import("https://cdn.jsdelivr.net/npm/zxing-wasm@3.3.1/dist/reader/index.js")
-            .then(module => {
-                window.zxingReadBarcodes = module.readBarcodesFromImageData;
-                console.log("zxing-wasm erfolgreich geladen");
-            })
-            .catch(err => console.error("Fehler beim Laden von zxing-wasm:", err));
-    }
+    if (!nativeBarcodeDetector) loadBarcodeFallback();
 
     try {
         let constraints;
@@ -1583,7 +1811,7 @@ async function handleBarcodeLookup(barcode) {
     if (spinner) spinner.style.display = 'flex';
 
     try {
-        const response = await fetch(`${FIREBASE_URL}/${cleanBarcode}.json`);
+        const response = await dbFetch(`${FIREBASE_URL}/${cleanBarcode}.json`);
         if (!response.ok) throw new Error('Firebase-Verbindung fehlgeschlagen');
 
         const data = await response.json();
@@ -1680,7 +1908,7 @@ async function searchFirebaseByProductName(rawQuery, limit = 20) {
         const endVal = v + '\uf8ff';
         const url = `${FIREBASE_URL}/.json?orderBy="product_name"&startAt=${encodeURIComponent(JSON.stringify(v))}&endAt=${encodeURIComponent(JSON.stringify(endVal))}&limitToFirst=${limit}`;
         try {
-            const res = await fetch(url);
+            const res = await dbFetch(url);
             if (res.ok) {
                 const data = await res.json();
                 if (data && typeof data === 'object') {
@@ -1930,9 +2158,9 @@ function renderIngredientResults(items, resultsEl) {
         const div = document.createElement('div');
         div.className = 'ingredient-dropdown-item';
         const checkmark = getIngredientCheckmark(item);
-        const brand = item.brands ? `<span class="ingredient-dropdown-brand">${item.brands}${checkmark}</span>` : (checkmark ? `<span class="ingredient-dropdown-brand">${checkmark}</span>` : '');
-        const kcal = item['energy-kcal_100g'] != null ? `<span class="ingredient-dropdown-kcal">${item['energy-kcal_100g']} kcal</span>` : '';
-        div.innerHTML = `<span class="ingredient-dropdown-name">${item.product_name || '?'}</span>${brand}${kcal}`;
+        const brand = item.brands ? `<span class="ingredient-dropdown-brand">${escapeHtml(item.brands)}${checkmark}</span>` : (checkmark ? `<span class="ingredient-dropdown-brand">${checkmark}</span>` : '');
+        const kcal = item['energy-kcal_100g'] != null ? `<span class="ingredient-dropdown-kcal">${escapeHtml(item['energy-kcal_100g'])} kcal</span>` : '';
+        div.innerHTML = `<span class="ingredient-dropdown-name">${escapeHtml(item.product_name || '?')}</span>${brand}${kcal}`;
 
         div.addEventListener('click', async () => {
             resultsEl.style.display = 'none';
@@ -1940,7 +2168,7 @@ function renderIngredientResults(items, resultsEl) {
             let fullData = item;
             if (item.barcode && !item.barcode.startsWith('manual-') && item['fat_100g'] === undefined) {
                 try {
-                    const res = await fetch(`${FIREBASE_URL}/${item.barcode}.json`);
+                    const res = await dbFetch(`${FIREBASE_URL}/${item.barcode}.json`);
                     if (res.ok) {
                         const data = await res.json();
                         if (data) fullData = data;
@@ -1988,7 +2216,7 @@ function renderRecipesList() {
                 badge.style.padding = '3px 8px';
                 badge.style.borderRadius = '12px';
                 badge.innerHTML = `
-                    ${label}
+                    ${escapeHtml(label)}
                     <span class="remove-label" style="display: inline-flex; align-items: center;" title="Filter entfernen">
                         <i data-feather="x" style="width: 12px; height: 12px;"></i>
                     </span>
@@ -2089,7 +2317,7 @@ function renderRecipesList() {
         let labelsHtml = '';
         if (recipe.labels && recipe.labels.length > 0) {
             labelsHtml = `<div class="card-labels">` +
-                recipe.labels.map(l => `<span class="card-label-badge">${l}</span>`).join('') +
+                recipe.labels.map(l => `<span class="card-label-badge">${escapeHtml(l)}</span>`).join('') +
                 `</div>`;
         }
 
@@ -2103,10 +2331,10 @@ function renderRecipesList() {
             ${imgHtml}
             <div class="recipe-card-info">
                 ${labelsHtml}
-                <h3>${recipe.titel || 'Unbenanntes Rezept'}</h3>
-                <p>${recipe.kurzbeschreibung || 'Keine Beschreibung vorhanden'}</p>
+                <h3>${escapeHtml(recipe.titel || 'Unbenanntes Rezept')}</h3>
+                <p>${escapeHtml(recipe.kurzbeschreibung || 'Keine Beschreibung vorhanden')}</p>
                 <span class="recipe-meta">
-                    <i data-feather="clock"></i> ${formatDuration(recipe.dauer)} &bull; 🔥 ${recipe.kalorien} kcal &bull; 💶 ${costPerPortion} €
+                    <i data-feather="clock"></i> ${formatDuration(recipe.dauer)} &bull; 🔥 ${escapeHtml(recipe.kalorien)} kcal &bull; 💶 ${costPerPortion} €
                 </span>
             </div>
         `;
@@ -2167,7 +2395,7 @@ function updateRecentList() {
         let labelsHtml = '';
         if (recipe.labels && recipe.labels.length > 0) {
             labelsHtml = `<div class="card-labels">` +
-                recipe.labels.map(l => `<span class="card-label-badge">${l}</span>`).join('') +
+                recipe.labels.map(l => `<span class="card-label-badge">${escapeHtml(l)}</span>`).join('') +
                 `</div>`;
         }
 
@@ -2176,7 +2404,7 @@ function updateRecentList() {
         item.dataset.id = recipe.id;
         item.innerHTML = `
             <div class="recent-info">
-                <span class="recent-title">${recipe.titel || 'Unbenanntes Rezept'}</span>
+                <span class="recent-title">${escapeHtml(recipe.titel || 'Unbenanntes Rezept')}</span>
                 ${labelsHtml}
             </div>
         `;
@@ -2217,7 +2445,7 @@ function setupSearch() {
                 matches.forEach(recipe => {
                     const item = document.createElement('div');
                     item.className = 'dropdown-item';
-                    item.innerHTML = `<i data-feather="file-text" style="width:16px;height:16px;color:var(--text-muted)"></i><span>${recipe.titel || 'Unbenanntes Rezept'}</span>`;
+                    item.innerHTML = `<i data-feather="file-text" style="width:16px;height:16px;color:var(--text-muted)"></i><span>${escapeHtml(recipe.titel || 'Unbenanntes Rezept')}</span>`;
 
                     item.addEventListener('click', () => {
                         newSearchInput.value = '';
@@ -2370,7 +2598,7 @@ function renderManageLabelsModal() {
             <div class="prep-section-item" style="display: flex; align-items: center; gap: 8px; width: 100%;">
                 <span class="prep-drag-handle" style="display: ${labelsEditingMode ? 'flex' : 'none'}; cursor: grab; color: #cbd5e1;"><i data-feather="menu" style="width: 14px; height: 14px;"></i></span>
                 <input type="checkbox" class="section-checkbox" ${isAllChecked ? 'checked' : ''} style="cursor: pointer; width: 16px; height: 16px;">
-                <h3 class="section-title" contenteditable="${labelsEditingMode}" data-placeholder="Abschnitts-Titel..." style="margin-left: 0; padding-left: 8px; flex: 1; outline: none;">${section.name}</h3>
+                <h3 class="section-title" contenteditable="${labelsEditingMode}" data-placeholder="Abschnitts-Titel..." style="margin-left: 0; padding-left: 8px; flex: 1; outline: none;">${escapeHtml(section.name)}</h3>
                 <button class="section-collapse-btn" title="Zugeordnete Labels ein-/ausklappen">
                     <i data-feather="${section.collapsed ? 'chevron-right' : 'chevron-down'}" style="width: 16px; height: 16px;"></i>
                 </button>
@@ -2467,7 +2695,7 @@ function createLabelChipElement(label) {
     }
     const showTrash = labelsEditingMode ? 'inline-flex' : 'none';
     chip.innerHTML = `
-        <span>${label}</span>
+        <span>${escapeHtml(label)}</span>
         <span class="remove-label" style="cursor: pointer; margin-left: 8px; display: ${showTrash}; align-items: center; color: #ef4444;" title="Label global löschen">
             <i data-feather="trash-2" style="width: 14px; height: 14px;"></i>
         </span>
@@ -2581,8 +2809,9 @@ function deleteLabelSection(index) {
 }
 
 function saveLabelSections() {
+    if (!isEditor) return;
     localStorage.setItem('label_sections', JSON.stringify(labelSections));
-    fetch(`${FIREBASE_URL}/label_sections.json`, {
+    dbFetch(`${FIREBASE_URL}/label_sections.json`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(labelSections)
@@ -2590,6 +2819,7 @@ function saveLabelSections() {
 }
 
 async function deleteGlobalLabel(label) {
+    if (!requireEditor()) return;
     // Rückfrage-Popup
     const confirmDelete = confirm(`Möchtest du das Label "${label}" wirklich unwiderruflich löschen? Es wird aus allen Rezepten und der globalen Liste gelöscht.`);
     if (!confirmDelete) return;
@@ -2625,7 +2855,7 @@ async function deleteGlobalLabel(label) {
 
     // 3. allLabels in Firebase sichern
     try {
-        await fetch(`${FIREBASE_URL}/labels.json`, {
+        await dbFetch(`${FIREBASE_URL}/labels.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(allLabels)
@@ -2659,7 +2889,7 @@ async function deleteGlobalLabel(label) {
 // Vorwärmen des Firebase-Suchindex, um Kaltstarts bei der ersten Suche zu verhindern
 function prewarmFirebaseSearchIndex() {
     console.log("Wärme Firebase-Suchindex vor...");
-    fetch(`${FIREBASE_URL}/.json?orderBy="product_name"&limitToFirst=1`)
+    dbFetch(`${FIREBASE_URL}/.json?orderBy="product_name"&limitToFirst=1`)
         .then(res => {
             if (res.ok) console.log("Firebase-Suchindex erfolgreich vorgewärmt.");
         })
@@ -2672,8 +2902,8 @@ function prewarmFirebaseSearchIndex() {
 document.addEventListener('DOMContentLoaded', () => {
     if (typeof feather !== 'undefined') feather.replace();
 
+    initAuth();
     loadRecipesFromFirebase();
-    prewarmFirebaseSearchIndex();
 
     // Automatischer Hintergrund-Sync bei Tab-Fokus und periodisch alle 60 Sekunden
     document.addEventListener('visibilitychange', () => {
@@ -2686,6 +2916,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setInterval(() => {
         if (document.visibilityState === 'visible') {
             console.log("Periodischer Hintergrund-Sync...");
+            refreshIdToken().catch(() => {});
             loadRecipesFromFirebase();
         }
     }, 60000);
@@ -2866,6 +3097,7 @@ document.addEventListener('DOMContentLoaded', () => {
  * angezeigten Zutaten (korrekte Portionsskalierung aus dem DOM).
  */
 function openBringModal() {
+    if (!requireEditor()) return;
     if (!currentRecipe || !currentRecipe.zutaten || currentRecipe.zutaten.length === 0) {
         showToast('Keine Zutaten', 'Dieses Rezept hat noch keine Zutaten.', true);
         return;
@@ -2919,9 +3151,9 @@ function renderBringItem(list, menge, einheit, name, index) {
             </svg>
         </span>
         <span class="bring-item-text">
-            ${menge !== '' ? `<span class="bring-item-menge">${menge}</span>` : ''}
-            ${einheit ? `<span class="bring-item-einheit">${einheit}</span>` : ''}
-            ${name}
+            ${menge !== '' ? `<span class="bring-item-menge">${escapeHtml(menge)}</span>` : ''}
+            ${einheit ? `<span class="bring-item-einheit">${escapeHtml(einheit)}</span>` : ''}
+            ${escapeHtml(name)}
         </span>
     `;
 
@@ -2990,13 +3222,13 @@ function sendToBring() {
     };
 
     // 3. Temporär in Firebase speichern (öffentliche URL für Bring!)
-    const shareKey = 'bring-' + Date.now();
+    const shareKey = 'bring-' + crypto.randomUUID();
     const firebaseShareUrl = `${FIREBASE_URL}/${shareKey}.json`;
 
     closeBringModal();
     showToast('Verbinde mit Bring!…', 'Zutaten werden übertragen…');
 
-    fetch(firebaseShareUrl, {
+    dbFetch(firebaseShareUrl, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(recipeData)
@@ -3034,7 +3266,7 @@ function sendToBring() {
 
         // 7. Firebase-Eintrag nach 5 Min aufräumen
         setTimeout(() => {
-            fetch(firebaseShareUrl, { method: 'DELETE' }).catch(() => {});
+            dbFetch(firebaseShareUrl, { method: 'DELETE' }).catch(() => {});
         }, 5 * 60 * 1000);
     })
     .catch(err => {
@@ -3045,6 +3277,7 @@ function sendToBring() {
 
 
 function createNewRecipe() {
+    if (!requireEditor()) return;
     const newRecipe = {
         id: 'new-' + Date.now(),
         titel: '',
@@ -3287,7 +3520,7 @@ function renderInlineResults(items, resultsEl) {
         const div = document.createElement('div');
         div.className = 'ingredient-dropdown-item';
         const checkmark = getIngredientCheckmark(item);
-        div.innerHTML = `<span class="ingredient-dropdown-name">${item.product_name || '?'}</span> <span class="ingredient-dropdown-brand">${item.brands || ''}${checkmark}</span>`;
+        div.innerHTML = `<span class="ingredient-dropdown-name">${escapeHtml(item.product_name || '?')}</span> <span class="ingredient-dropdown-brand">${escapeHtml(item.brands)}${checkmark}</span>`;
         div.addEventListener('click', async () => {
             resultsEl.style.display = 'none';
             document.getElementById('inline-ingredient-search').value = '';
@@ -3295,7 +3528,7 @@ function renderInlineResults(items, resultsEl) {
             let fullData = item;
             if (item.barcode && !item.barcode.startsWith('manual-') && item['fat_100g'] === undefined) {
                 try {
-                    const res = await fetch(`${FIREBASE_URL}/${item.barcode}.json`);
+                    const res = await dbFetch(`${FIREBASE_URL}/${item.barcode}.json`);
                     if (res.ok) {
                         const data = await res.json();
                         if (data) fullData = data;
@@ -3392,10 +3625,10 @@ function renderStandaloneResults(items, resultsEl) {
         const div = document.createElement('div');
         div.className = 'ingredient-dropdown-item';
         const checkmark = getIngredientCheckmark(item);
-        const brand = item.brands ? `<span class="ingredient-dropdown-brand">${item.brands}${checkmark}</span>` : (checkmark ? `<span class="ingredient-dropdown-brand">${checkmark}</span>` : '');
+        const brand = item.brands ? `<span class="ingredient-dropdown-brand">${escapeHtml(item.brands)}${checkmark}</span>` : (checkmark ? `<span class="ingredient-dropdown-brand">${checkmark}</span>` : '');
         const kcal = item['energy-kcal_100g'] != null
-            ? `<span class="ingredient-dropdown-kcal">${item['energy-kcal_100g']} kcal</span>` : '';
-        div.innerHTML = `<span class="ingredient-dropdown-name">${item.product_name || '?'}</span>${brand}${kcal}`;
+            ? `<span class="ingredient-dropdown-kcal">${escapeHtml(item['energy-kcal_100g'])} kcal</span>` : '';
+        div.innerHTML = `<span class="ingredient-dropdown-name">${escapeHtml(item.product_name || '?')}</span>${brand}${kcal}`;
         div.addEventListener('click', async () => {
             resultsEl.style.display = 'none';
             document.getElementById('search-modal').style.display = 'none';
@@ -3403,7 +3636,7 @@ function renderStandaloneResults(items, resultsEl) {
             let fullData = item;
             if (item.barcode && !item.barcode.startsWith('manual-') && item['fat_100g'] === undefined) {
                 try {
-                    const res = await fetch(`${FIREBASE_URL}/${item.barcode}.json`);
+                    const res = await dbFetch(`${FIREBASE_URL}/${item.barcode}.json`);
                     if (res.ok) {
                         const data = await res.json();
                         if (data) fullData = data;
@@ -3425,6 +3658,7 @@ function renderStandaloneResults(items, resultsEl) {
 // RECIPE DELETION
 // ============================================================
 async function deleteRecipe(recipeId) {
+    if (!requireEditor()) return;
     if (!confirm("Bist du dir sicher, dass du das Rezept löschen willst?")) return;
 
     try {
@@ -3436,12 +3670,12 @@ async function deleteRecipe(recipeId) {
         localStorage.setItem('recent_recipes', JSON.stringify(recentRecipeIds));
         updateRecentList();
 
-        const response = await fetch(`${FIREBASE_URL}/recipes/${recipeId}.json`, {
+        const response = await dbFetch(`${FIREBASE_URL}/recipes/${recipeId}.json`, {
             method: 'DELETE'
         });
 
         // In Firebase unter gelöschten Rezepten registrieren (für Multi-Device Sync)
-        fetch(`${FIREBASE_URL}/deleted_recipes/${recipeId}.json`, {
+        dbFetch(`${FIREBASE_URL}/deleted_recipes/${recipeId}.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(Date.now())
@@ -3472,17 +3706,19 @@ function renderLabels(labels) {
         const chip = document.createElement('div');
         chip.className = 'label-chip';
         chip.innerHTML = `
-            ${label}
-            <span class="remove-label" onclick="removeLabelFromRecipe('${label}')" title="Label entfernen">
+            ${escapeHtml(label)}
+            <span class="remove-label" title="Label entfernen">
                 <i data-feather="x"></i>
             </span>
         `;
+        chip.querySelector('.remove-label').addEventListener('click', () => removeLabelFromRecipe(label));
         container.appendChild(chip);
     });
     if (typeof feather !== 'undefined') feather.replace();
 }
 
 async function addLabelToRecipe(labelName) {
+    if (!requireEditor()) return;
     if (!labelName) return;
     const cleanLabel = labelName.trim();
     if (!cleanLabel) return;
@@ -3498,7 +3734,7 @@ async function addLabelToRecipe(labelName) {
             localStorage.setItem('global_labels', JSON.stringify(allLabels));
             // Save to Firebase globally
             const key = cleanLabel.replace(/[.#$[\]/]/g, '_');
-            fetch(`${FIREBASE_URL}/labels/${encodeURIComponent(key)}.json`, {
+            dbFetch(`${FIREBASE_URL}/labels/${encodeURIComponent(key)}.json`, {
                 method: 'PUT',
                 body: JSON.stringify(cleanLabel)
             }).catch(e => console.error("Fehler beim Speichern des globalen Labels", e));
@@ -3531,7 +3767,7 @@ function setupLabelSearch() {
         matches.forEach(item => {
             const div = document.createElement('div');
             div.className = 'ingredient-dropdown-item';
-            div.innerHTML = `<span class="ingredient-dropdown-name">${item}</span>`;
+            div.innerHTML = `<span class="ingredient-dropdown-name">${escapeHtml(item)}</span>`;
             div.addEventListener('click', () => {
                 resultsEl.style.display = 'none';
                 input.value = '';

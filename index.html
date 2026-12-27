@@ -4,19 +4,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Browser-Sperre: Skripte und Verbindungen nur aus diesen Quellen -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://rezepte-hub-default-rtdb.europe-west1.firebasedatabase.app https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://apis.google.com; frame-src https://rezepte-hub.firebaseapp.com; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>Rezept Hub</title>
     <!-- Eigenes Styling mit Cache-Buster -->
-    <link rel="stylesheet" href="style.css?v=16">
+    <link rel="stylesheet" href="style.css?v=17">
     <!-- Google Fonts: Inter -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <!-- Feather Icons für einfache, saubere Icons -->
-    <script src="https://unpkg.com/feather-icons"></script>
-    <!-- marked.js für Markdown-Rendering -->
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="vendor/feather.min.js"></script>
     <!-- SortableJS für Drag & Drop -->
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+    <script src="vendor/Sortable.min.js"></script>
+    <!-- Google-Anmeldung über Firebase -->
+    <script src="vendor/firebase-app-compat.js"></script>
+    <script src="vendor/firebase-auth-compat.js"></script>
 
 </head>
 
@@ -26,6 +29,7 @@
         <header class="header">
             <h1>Mein Küchen-Hub</h1>
             <p class="subtitle">Willkommen zurück! Was kochen wir heute?</p>
+            <button class="ctrl-btn" id="btn-auth"><i data-feather="user"></i> <span id="auth-label">Anmelden</span></button>
         </header>
 
         <main class="bento-grid">
@@ -643,7 +647,7 @@
     <div id="toast-container" class="toast-container"></div>
 
     <!-- Eigene Logik mit Cache-Buster für mobile Endgeräte -->
-    <script src="app.js?v=50"></script>
+    <script src="app.js?v=51"></script>
 </body>
 
 </html>
